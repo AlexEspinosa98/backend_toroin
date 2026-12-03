@@ -2,6 +2,7 @@
 sobre la que se portan el resto de módulos del prototipo."""
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from ..audit import registrar
 from ..deps import Ctx, exigir_modulo
@@ -61,9 +62,19 @@ def editar_obra(id_: str, datos: ObraIn, request: Request, ctx: Ctx = Depends(ex
 @router.delete("/obras/{id_}", status_code=204)
 def borrar_obra(id_: str, request: Request, ctx: Ctx = Depends(exigir_modulo("obras", "admin", "gerencia"))):
     o = _de_empresa(ctx, Obra, id_)
-    registrar(ctx.db, accion="obra.borrar", usuario=ctx.usuario, empresa_id=ctx.empresa_id, entidad="obra", entidad_id=o.id, detalle={"nombre": o.nombre}, request=request)
-    ctx.db.delete(o)
+    _borrar_sin_dependientes(ctx, o, "La obra ya tiene contrato, personal asignado o registros: no se puede eliminar sin perder esa historia.")
+    registrar(ctx.db, accion="obra.borrar", usuario=ctx.usuario, empresa_id=ctx.empresa_id, entidad="obra", entidad_id=id_, detalle={"nombre": o.nombre}, request=request)
     ctx.db.commit()
+
+
+def _borrar_sin_dependientes(ctx: Ctx, fila, mensaje: str) -> None:
+    """Borra la fila si nada depende de ella; si la base la rechaza por llaves foráneas, responde 409 y no un error del servidor."""
+    try:
+        with ctx.db.begin_nested():
+            ctx.db.delete(fila)
+            ctx.db.flush()
+    except IntegrityError:
+        raise HTTPException(409, mensaje)
 
 
 # ---------- Personal ----------
@@ -96,6 +107,6 @@ def editar_trabajador(id_: str, datos: TrabajadorIn, request: Request, ctx: Ctx 
 @router.delete("/personal/{id_}", status_code=204)
 def borrar_trabajador(id_: str, request: Request, ctx: Ctx = Depends(exigir_modulo("personal", "admin", "gerencia", "rrhh"))):
     t = _de_empresa(ctx, Trabajador, id_)
-    registrar(ctx.db, accion="trabajador.borrar", usuario=ctx.usuario, empresa_id=ctx.empresa_id, entidad="trabajador", entidad_id=t.id, request=request)
-    ctx.db.delete(t)
+    _borrar_sin_dependientes(ctx, t, f"{t.nombre} ya tiene asignaciones, asistencia o pagos: no se puede eliminar. Retírelo de la obra en su lugar.")
+    registrar(ctx.db, accion="trabajador.borrar", usuario=ctx.usuario, empresa_id=ctx.empresa_id, entidad="trabajador", entidad_id=id_, request=request)
     ctx.db.commit()

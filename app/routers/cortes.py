@@ -137,6 +137,10 @@ def _corte_json(ctx: Ctx, c: Corte, con_filas: bool = True) -> dict:
         filas = _filas(ctx, c.id)
         d["filas"] = [_fila_json(f) for f in filas]
         d["avisos"] = _avisos(c, filas)
+        fuera = _excluidos(c)
+        nombres = {t.id: t.nombre for t in ctx.db.scalars(select(Trabajador).where(
+            Trabajador.empresa_id == ctx.empresa_id, Trabajador.id.in_(fuera)))} if fuera else {}
+        d["excluidos"] = [{"trabajador_id": t, "nombre": nombres.get(t, "")} for t in fuera]
     return d
 
 
@@ -146,10 +150,28 @@ def _sugerir_abono(saldo: float, cuota: float, disponible: float) -> float:
     return round(max(0.0, min(saldo, tope, disponible)), 2)
 
 
+def _excluidos(c: Corte) -> list[str]:
+    return list((c.config or {}).get("excluidos", []))
+
+
 def _liquidar_en(ctx: Ctx, c: Corte) -> list[dict]:
+    fuera = _excluidos(c)
     datos = liquidar_periodo(ctx, c.desde, c.hasta, c.obra_id or None, c.hasta)
-    c.config = datos["config"]
-    return datos["filas"]
+    c.config = datos["config"] | {"excluidos": fuera}
+    return [r for r in datos["filas"] if r["trabajador_id"] not in fuera]
+
+
+def _validar_periodo(ctx: Ctx, obra_id: str, desde: date, hasta: date, sin: str | None = None) -> None:
+    if hasta < desde:
+        raise HTTPException(422, "La fecha final no puede ser anterior a la inicial")
+    if hasta > date.today():
+        raise HTTPException(422, "El corte no puede terminar en una fecha futura")
+    q = [Corte.empresa_id == ctx.empresa_id, Corte.obra_id == obra_id, Corte.desde <= hasta, Corte.hasta >= desde]
+    if sin:
+        q.append(Corte.id != sin)
+    chocan = ctx.db.scalar(select(Corte).where(*q))
+    if chocan:
+        raise HTTPException(409, f"Ya hay un corte de {chocan.desde} a {chocan.hasta} que se cruza con este periodo")
 
 
 def _volcar(ctx: Ctx, c: Corte, conservar: dict[str, tuple[float, float, str]] | None = None) -> None:
@@ -222,13 +244,7 @@ def crear(datos: CorteIn, request: Request, ctx: Ctx = Depends(exigir_modulo("pa
     """Liquida el periodo y lo guarda abierto, con los préstamos propuestos. Nada se descuenta hasta cerrarlo."""
     if datos.obra_id:
         obra_de(ctx, datos.obra_id)
-    if datos.hasta > date.today():
-        raise HTTPException(422, "El corte no puede terminar en una fecha futura")
-    chocan = ctx.db.scalar(select(Corte).where(
-        Corte.empresa_id == ctx.empresa_id, Corte.obra_id == datos.obra_id,
-        Corte.desde <= datos.hasta, Corte.hasta >= datos.desde))
-    if chocan:
-        raise HTTPException(409, f"Ya hay un corte de {chocan.desde} a {chocan.hasta} que se cruza con este periodo")
+    _validar_periodo(ctx, datos.obra_id, datos.desde, datos.hasta)
     c = Corte(empresa_id=ctx.empresa_id, obra_id=datos.obra_id, desde=datos.desde, hasta=datos.hasta,
               notas=datos.notas.strip(), creado_por=ctx.usuario.nombre, totales={}, config={})
     ctx.db.add(c)
@@ -242,10 +258,19 @@ def crear(datos: CorteIn, request: Request, ctx: Ctx = Depends(exigir_modulo("pa
 
 @router.put("/cortes/{cid}")
 def editar(cid: str, datos: CorteEditIn, request: Request, ctx: Ctx = Depends(exigir_modulo("pagos", *ROLES_ESCRIBE))):
-    """Ajusta los descuentos del corte, o lo vuelve a liquidar si la asistencia cambió. Solo mientras está abierto."""
+    """Ajusta descuentos, periodo y quién entra en el corte, o lo vuelve a liquidar si la asistencia cambió. Solo mientras está abierto."""
     c = _de(ctx, cid)
     if c.estado != "abierto":
         raise HTTPException(409, "El corte está cerrado. Reábralo para cambiarlo.")
+    recalcular = datos.recalcular
+    desde, hasta = datos.desde or c.desde, datos.hasta or c.hasta
+    if (desde, hasta) != (c.desde, c.hasta):
+        _validar_periodo(ctx, c.obra_id, desde, hasta, sin=c.id)
+        c.desde, c.hasta = desde, hasta
+        recalcular = True
+    if datos.excluidos is not None and sorted(set(datos.excluidos)) != sorted(_excluidos(c)):
+        c.config = {**(c.config or {}), "excluidos": sorted(set(datos.excluidos))}
+        recalcular = True
     c.notas = datos.notas.strip()
     ajustes = {f.id: f for f in datos.filas}
     filas = _filas(ctx, c.id)
@@ -258,13 +283,14 @@ def editar(cid: str, datos: CorteEditIn, request: Request, ctx: Ctx = Depends(ex
             raise HTTPException(422, f"Los descuentos de {f.nombre} superan lo que se le debe pagar")
         f.prestamo, f.otras, f.nota = round(a.prestamo, 2), round(a.otras, 2), a.nota.strip()
         f.neto = _neto(f)
-    if datos.recalcular:
+    if recalcular:
         _volcar(ctx, c, {f.trabajador_id: (f.prestamo, f.otras, f.nota) for f in filas})
     else:
         ctx.db.flush()
         c.totales = _totales(_filas(ctx, c.id))
     registrar(ctx.db, accion="corte.editar", usuario=ctx.usuario, empresa_id=ctx.empresa_id, entidad="corte", entidad_id=c.id,
-              detalle={"recalculado": datos.recalcular, "neto": c.totales.get("neto")}, request=request)
+              detalle={"recalculado": recalcular, "desde": str(c.desde), "hasta": str(c.hasta),
+                       "excluidos": len(_excluidos(c)), "neto": c.totales.get("neto")}, request=request)
     ctx.db.commit()
     return _corte_json(ctx, c)
 
@@ -325,6 +351,9 @@ def borrar(cid: str, request: Request, ctx: Ctx = Depends(exigir_modulo("pagos",
         raise HTTPException(409, "Un corte cerrado no se borra: reábralo primero si de verdad lo quiere eliminar")
     for f in _filas(ctx, c.id):
         ctx.db.delete(f)
+    # Sin relationship() SQLAlchemy no sabe que las filas dependen del corte y puede borrarlo primero:
+    # PostgreSQL lo rechaza por la llave foránea. Las filas se mandan a la base antes.
+    ctx.db.flush()
     registrar(ctx.db, accion="corte.borrar", usuario=ctx.usuario, empresa_id=ctx.empresa_id, entidad="corte", entidad_id=c.id,
               detalle={"desde": str(c.desde), "hasta": str(c.hasta)}, request=request)
     ctx.db.delete(c)

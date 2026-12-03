@@ -9,7 +9,7 @@ from ..audit import registrar
 from ..models import Actividad, Contrato, Obra, Otrosi, RegistroBitacora
 from ..deps import Ctx, contexto, exigir_modulo
 from ..schemas import OtrosiIn
-from .contrato import ROLES_ESCRIBE, acceso, obra_de, recalcular_vigente
+from .contrato import ROLES_ESCRIBE, acceso, obra_de, quitar_tareas, recalcular_vigente
 
 router = APIRouter(tags=["contrato"])
 
@@ -197,7 +197,9 @@ def eliminar(obra_id: str, oid: str, request: Request, ctx: Ctx = Depends(exigir
         nombres = ", ".join(f"«{a.nombre}»" for a in items if a.id in bloqueados)
         raise HTTPException(409, f"No se puede eliminar: {nombres} ya tiene avance registrado en la bitácora")
     for a in items:
-        for h in ctx.db.scalars(select(Actividad).where(Actividad.padre_id == a.id, Actividad.empresa_id == ctx.empresa_id)):
+        hijos = list(ctx.db.scalars(select(Actividad).where(Actividad.padre_id == a.id, Actividad.empresa_id == ctx.empresa_id)))
+        quitar_tareas(ctx, [a.id, *[h.id for h in hijos]])
+        for h in hijos:
             ctx.db.delete(h)
         ctx.db.delete(a)
     numero = o.numero

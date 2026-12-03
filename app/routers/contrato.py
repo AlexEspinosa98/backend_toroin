@@ -7,7 +7,7 @@ from sqlalchemy import select
 from .. import catalog
 from ..audit import registrar
 from ..deps import Ctx, contexto, exigir_modulo, modulos_de_usuario
-from ..models import Actividad, Asistencia, Contrato, Obra, Otrosi, RegistroBitacora
+from ..models import Actividad, Asistencia, Contrato, Foto, Obra, Otrosi, RegistroBitacora, Tarea
 from ..reglas import aporte_al_padre, ejecutado_de_items, ejecutado_por_actividad, resumen_obra, subitems_por_padre
 from ..schemas import ContratoIn, SubitemIn
 
@@ -182,6 +182,7 @@ def guardar_contrato(obra_id: str, datos: ContratoIn, request: Request, ctx: Ctx
         hijos = list(ctx.db.scalars(select(Actividad).where(Actividad.padre_id == id_, Actividad.empresa_id == ctx.empresa_id)))
         if any(ctx.db.scalar(select(RegistroBitacora.id).where(RegistroBitacora.actividad_id == h.id).limit(1)) for h in hijos):
             raise HTTPException(409, f"No se puede quitar «{fila.nombre}»: sus subítems ya tienen avance registrado")
+        quitar_tareas(ctx, [id_, *[h.id for h in hijos]])
         for h in hijos:
             ctx.db.delete(h)
         ctx.db.delete(fila)
@@ -260,10 +261,53 @@ def guardar_subitems(obra_id: str, aid: str, datos: list[SubitemIn], request: Re
         if id_ in usados:
             continue
         if ejec.get(id_, 0.0) > 0:
-            raise HTTPException(409, f"No se puede quitar «{fila.nombre}»: ya tiene avance registrado en la bitácora")
+            raise HTTPException(409, f"No se puede quitar «{fila.nombre}»: ya tiene avance registrado en la bitácora. "
+                                     "Un administrador puede borrar ese avance primero.")
+        quitar_tareas(ctx, [id_])
         ctx.db.delete(fila)
 
     registrar(ctx.db, accion="contrato.subitems", usuario=ctx.usuario, empresa_id=ctx.empresa_id, entidad="actividad", entidad_id=item.id,
               detalle={"item": item.nombre, "subitems": len(datos), "repartido": reparto}, request=request)
     ctx.db.commit()
     return _salida_subitems(ctx, item)
+
+
+# ---------- Borrar avance: para quitar actividades mal cargadas o rehacer cortes ----------
+def quitar_tareas(ctx: Ctx, actividad_ids: list[str]) -> int:
+    """Quita las tareas que apuntan a actividades que se van a borrar, para no dejar asignaciones huérfanas."""
+    if not actividad_ids:
+        return 0
+    ts = list(ctx.db.scalars(select(Tarea).where(Tarea.empresa_id == ctx.empresa_id, Tarea.actividad_id.in_(actividad_ids))))
+    for t in ts:
+        ctx.db.delete(t)
+    return len(ts)
+
+
+@router.delete("/obras/{obra_id}/actividades/{aid}/avance")
+def borrar_avance(obra_id: str, aid: str, request: Request, ctx: Ctx = Depends(exigir_modulo("contrato", *ROLES_ESCRIBE))):
+    """Borra todo el avance registrado (y sus fotos) de la actividad y de sus subítems. No toca días ya pagados en un corte cerrado."""
+    from .asistencia import corte_cerrado_en  # evita la importación circular
+
+    obra_de(ctx, obra_id)
+    a = ctx.db.get(Actividad, aid)
+    if not a or a.empresa_id != ctx.empresa_id or a.obra_id != obra_id:
+        raise HTTPException(404, "Actividad no encontrada")
+    ids = [a.id]
+    if not a.padre_id:
+        ids += list(ctx.db.scalars(select(Actividad.id).where(Actividad.padre_id == a.id, Actividad.empresa_id == ctx.empresa_id)))
+    regs = list(ctx.db.scalars(select(RegistroBitacora).where(RegistroBitacora.empresa_id == ctx.empresa_id,
+                                                              RegistroBitacora.actividad_id.in_(ids))))
+    for fecha in sorted({r.fecha for r in regs}):
+        c = corte_cerrado_en(ctx, obra_id, fecha)
+        if c:
+            raise HTTPException(409, f"Hay avance del {fecha} pagado en el corte cerrado del {c.desde} al {c.hasta}. Reábralo antes de borrarlo.")
+    fotos = {fid for r in regs for fid in (r.fotos or [])}
+    for f in (ctx.db.scalars(select(Foto).where(Foto.empresa_id == ctx.empresa_id, Foto.id.in_(fotos))) if fotos else []):
+        ctx.db.delete(f)
+    cantidad = round(sum(r.cantidad for r in regs), 6)
+    for r in regs:
+        ctx.db.delete(r)
+    registrar(ctx.db, accion="bitacora.borrar_avance", usuario=ctx.usuario, empresa_id=ctx.empresa_id, entidad="actividad", entidad_id=a.id,
+              detalle={"actividad": a.nombre, "registros": len(regs), "cantidad": cantidad}, request=request)
+    ctx.db.commit()
+    return {"ok": True, "registros": len(regs), "cantidad": cantidad}

@@ -9,7 +9,7 @@ from ..deps import Ctx, exigir_modulo
 from ..models import Actividad, Asistencia, Foto, RegistroBitacora, Tarea, Trabajador
 from ..reglas import MOTIVOS_ATRASO, habilitacion, tarea_vigente
 from ..schemas import AsignarTareasIn, FotoIn, RegistroBitacoraIn
-from .asistencia import asignados_en
+from .asistencia import sin_corte_cerrado, asignados_en
 from .contrato import obra_de
 
 router = APIRouter(tags=["bitacora"])
@@ -93,6 +93,7 @@ def guardar_registro(datos: RegistroBitacoraIn, request: Request, ctx: Ctx = Dep
     obra_de(ctx, datos.obra_id)
     if datos.fecha > date.today():
         raise HTTPException(422, "No se puede registrar avance de una fecha futura")
+    sin_corte_cerrado(ctx, datos.obra_id, datos.fecha)
     act = ctx.db.get(Actividad, datos.actividad_id)
     if not act or act.empresa_id != ctx.empresa_id or act.obra_id != datos.obra_id:
         raise HTTPException(404, "Actividad no encontrada")
@@ -149,6 +150,7 @@ def borrar_registro(id_: str, request: Request, ctx: Ctx = Depends(exigir_modulo
     r = ctx.db.get(RegistroBitacora, id_)
     if not r or r.empresa_id != ctx.empresa_id:
         raise HTTPException(404, "No encontrado")
+    sin_corte_cerrado(ctx, r.obra_id, r.fecha)
     for fid in r.fotos or []:
         f = ctx.db.get(Foto, fid)
         if f and f.empresa_id == ctx.empresa_id:

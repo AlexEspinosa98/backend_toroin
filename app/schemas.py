@@ -312,6 +312,10 @@ class CorteEditIn(BaseModel):
     notas: str = Field(default="", max_length=300)
     filas: list[CorteFilaIn] = []
     recalcular: bool = False     # vuelve a liquidar con la asistencia de hoy
+    # Cambiar el periodo o quién entra obliga a volver a liquidar.
+    desde: date | None = None
+    hasta: date | None = None
+    excluidos: list[str] | None = None  # trabajador_id que no se pagan en este corte; None = no cambia
 
 
 class SubitemIn(BaseModel):

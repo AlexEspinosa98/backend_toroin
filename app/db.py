@@ -2,7 +2,7 @@ import socket
 import time
 
 import psycopg
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
@@ -14,6 +14,14 @@ _url = _s.db_url
 
 if _url.startswith("sqlite"):
     engine = create_engine(_url, connect_args={"check_same_thread": False})
+
+    # SQLite no revisa las llaves foráneas si no se le pide. PostgreSQL sí: sin esto, los tests
+    # pasan con borrados en un orden que en producción falla.
+    @event.listens_for(engine, "connect")
+    def _fk_sqlite(conexion, _registro):
+        cur = conexion.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
 else:
     # Serverless (Vercel) + pooler de Supabase en modo transacción:
     #  - NullPool: cada invocación abre/cierra; el pooler del proveedor reparte las conexiones.

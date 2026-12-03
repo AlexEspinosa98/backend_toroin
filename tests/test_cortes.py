@@ -55,12 +55,13 @@ def test_el_corte_congela_la_liquidacion_del_periodo(client, root):
     assert f["neto"] == round(420000 * 0.92 + f["auxilio"], 2)
     assert [s["reconocido"] for s in f["detalle"]["semanas"]] == [True]
 
-    # al cerrarlo queda congelado aunque después cambie la asistencia
+    # al cerrarlo queda congelado: la asistencia de ese periodo ya no se cambia sin reabrirlo
     cerrado = client.post(f"/cortes/{c['id']}/cerrar", headers=h)
     assert cerrado.status_code == 200, cerrado.text
     assert cerrado.json()["estado"] == "cerrado" and cerrado.json()["cerrado_por"]
-    client.put("/asistencia", json={"obra_id": obra["id"], "fecha": str(LUN),
-                                    "marcas": [{"trabajador_id": ana["id"], "asistio": False, "motivo": "Sin justificar"}]}, headers=h)
+    cambio = client.put("/asistencia", json={"obra_id": obra["id"], "fecha": str(LUN),
+                                             "marcas": [{"trabajador_id": ana["id"], "asistio": False, "motivo": "Sin justificar"}]}, headers=h)
+    assert cambio.status_code == 409
     assert client.get(f"/cortes/{c['id']}", headers=h).json()["filas"][0]["devengado"] == 420000
 
 
